@@ -1,0 +1,176 @@
+<!--
+  sysmon-config.xml — trimmed SwiftOnSecurity-style Sysmon baseline for the Home SOC Lab.
+
+  Purpose : generate the high-signal Windows telemetry the custom Wazuh rules in
+            ../rules/ depend on (process creation with full command lines, LSASS
+            access, network connections, file creation, DNS queries), without
+            drowning the Wazuh indexer in noise.
+  Source  : structure and include/exclude philosophy follow the well-known
+            SwiftOnSecurity sysmon-config (https://github.com/SwiftOnSecurity/sysmon-config),
+            heavily trimmed for a single-user home lab.
+  Install : Sysmon64.exe -accepteula -i sysmon-config.xml
+  Update  : Sysmon64.exe -c sysmon-config.xml
+  Schema  : Sysmon 4.90 (Sysmon 15.x). Event IDs used by the lab rules:
+            1 = ProcessCreate, 3 = NetworkConnect, 7 = ImageLoad,
+            10 = ProcessAccess, 11 = FileCreate, 22 = DNSQuery.
+-->
+<Sysmon schemaversion="4.90">
+  <HashAlgorithms>md5,sha256,IMPHASH</HashAlgorithms>
+  <CheckRevocation/>
+  <DnsLookup>False</DnsLookup> <!-- no reverse lookups; keeps DNS events fast and quiet -->
+  <EventFiltering>
+
+    <!-- ============================================================= -->
+    <!-- Event ID 1: Process creation.                                 -->
+    <!-- Log LOLBins, scripting engines and discovery tools in full;   -->
+    <!-- drop the noisiest known-good updaters. The Wazuh discovery    -->
+    <!-- and PowerShell rules key off these command lines.             -->
+    <!-- ============================================================= -->
+    <RuleGroup name="" groupRelation="or">
+      <ProcessCreate onmatch="include">
+        <Image condition="end with">powershell.exe</Image>
+        <Image condition="end with">pwsh.exe</Image>
+        <Image condition="end with">cmd.exe</Image>
+        <Image condition="end with">wscript.exe</Image>
+        <Image condition="end with">cscript.exe</Image>
+        <Image condition="end with">mshta.exe</Image>
+        <Image condition="end with">rundll32.exe</Image>
+        <Image condition="end with">regsvr32.exe</Image>
+        <Image condition="end with">wmic.exe</Image>
+        <Image condition="end with">whoami.exe</Image>
+        <Image condition="end with">net.exe</Image>
+        <Image condition="end with">net1.exe</Image>
+        <Image condition="end with">ipconfig.exe</Image>
+        <Image condition="end with">systeminfo.exe</Image>
+        <Image condition="end with">tasklist.exe</Image>
+        <Image condition="end with">nltest.exe</Image>
+        <Image condition="end with">vssadmin.exe</Image>
+        <Image condition="end with">wbadmin.exe</Image>
+        <Image condition="end with">bcdedit.exe</Image>
+        <Image condition="end with">certutil.exe</Image>
+        <Image condition="end with">bitsadmin.exe</Image>
+        <Image condition="end with">curl.exe</Image>
+        <Image condition="end with">procdump.exe</Image>
+        <Image condition="end with">mimikatz.exe</Image>
+      </ProcessCreate>
+    </RuleGroup>
+    <RuleGroup name="" groupRelation="or">
+      <ProcessCreate onmatch="exclude">
+        <!-- Known-good background noise on a personal machine -->
+        <Image condition="end with">SearchIndexer.exe</Image>
+        <Image condition="end with">RuntimeBroker.exe</Image>
+        <ParentImage condition="end with">GoogleUpdate.exe</ParentImage>
+        <ParentImage condition="end with">MicrosoftEdgeUpdate.exe</ParentImage>
+      </ProcessCreate>
+    </RuleGroup>
+
+    <!-- ============================================================= -->
+    <!-- Event ID 3: Network connection.                               -->
+    <!-- Log outbound connections from scripting/LOLBin processes —    -->
+    <!-- browsers are excluded, they would flood the indexer.          -->
+    <!-- ============================================================= -->
+    <RuleGroup name="" groupRelation="or">
+      <NetworkConnect onmatch="include">
+        <Image condition="end with">powershell.exe</Image>
+        <Image condition="end with">pwsh.exe</Image>
+        <Image condition="end with">cmd.exe</Image>
+        <Image condition="end with">wscript.exe</Image>
+        <Image condition="end with">cscript.exe</Image>
+        <Image condition="end with">mshta.exe</Image>
+        <Image condition="end with">rundll32.exe</Image>
+        <Image condition="end with">certutil.exe</Image>
+        <Image condition="end with">bitsadmin.exe</Image>
+        <Image condition="end with">curl.exe</Image>
+        <Initiated condition="is">true</Initiated>
+      </NetworkConnect>
+    </RuleGroup>
+    <RuleGroup name="" groupRelation="or">
+      <NetworkConnect onmatch="exclude">
+        <Image condition="end with">chrome.exe</Image>
+        <Image condition="end with">msedge.exe</Image>
+        <Image condition="end with">firefox.exe</Image>
+        <DestinationPort condition="is">53</DestinationPort> <!-- DNS handled by Event 22 -->
+      </NetworkConnect>
+    </RuleGroup>
+
+    <!-- ============================================================= -->
+    <!-- Event ID 10: Process access.                                  -->
+    <!-- THE credential-theft tripwire: any process opening lsass.exe  -->
+    <!-- with a memory-read access mask. Feeds Wazuh rule 100100.      -->
+    <!-- Also watch credential-store browsers' Login Data is out of    -->
+    <!-- scope here; LSASS + SAM hives are the high-value targets.     -->
+    <!-- ============================================================= -->
+    <RuleGroup name="" groupRelation="or">
+      <ProcessAccess onmatch="include">
+        <TargetImage condition="end with">lsass.exe</TargetImage>
+        <GrantedAccess condition="is">0x1010</GrantedAccess>   <!-- PROCESS_VM_READ | QUERY_LIMITED -->
+        <GrantedAccess condition="is">0x1410</GrantedAccess>   <!-- + PROCESS_VM_OPERATION variants -->
+        <GrantedAccess condition="is">0x1438</GrantedAccess>   <!-- full read used by dump tools -->
+        <GrantedAccess condition="is">0x143a</GrantedAccess>
+        <GrantedAccess condition="is">0x1fffff</GrantedAccess> <!-- PROCESS_ALL_ACCESS -->
+      </ProcessAccess>
+    </RuleGroup>
+    <RuleGroup name="" groupRelation="or">
+      <ProcessAccess onmatch="exclude">
+        <!-- Legitimate, constant LSASS touchers on stock Windows -->
+        <SourceImage condition="end with">MsMpEng.exe</SourceImage>   <!-- Defender -->
+        <SourceImage condition="end with">csrss.exe</SourceImage>
+        <SourceImage condition="end with">wininit.exe</SourceImage>
+        <SourceImage condition="end with">services.exe</SourceImage>
+        <SourceImage condition="end with">svchost.exe</SourceImage>
+      </ProcessAccess>
+    </RuleGroup>
+
+    <!-- ============================================================= -->
+    <!-- Event ID 11: File creation.                                   -->
+    <!-- Executables/scripts landing in user-writable locations and    -->
+    <!-- the EICAR test file used by test case TC02.                   -->
+    <!-- ============================================================= -->
+    <RuleGroup name="" groupRelation="or">
+      <FileCreate onmatch="include">
+        <TargetFilename condition="contains">\Downloads\</TargetFilename>
+        <TargetFilename condition="contains">\AppData\Local\Temp\</TargetFilename>
+        <TargetFilename condition="contains">\Users\Public\</TargetFilename>
+        <TargetFilename condition="end with">eicar.com</TargetFilename>
+        <TargetFilename condition="end with">eicar.com.txt</TargetFilename>
+        <TargetFilename condition="end with">.ps1</TargetFilename>
+        <TargetFilename condition="end with">.vbs</TargetFilename>
+        <TargetFilename condition="end with">.js</TargetFilename>
+        <TargetFilename condition="end with">.hta</TargetFilename>
+        <TargetFilename condition="end with">.lnk</TargetFilename>
+      </FileCreate>
+    </RuleGroup>
+
+    <!-- ============================================================= -->
+    <!-- Event ID 7: Image (DLL) loaded.                               -->
+    <!-- Narrow: credential-theft relevant loads only, to keep volume  -->
+    <!-- sane. comsvcs.dll loaded by rundll32 is the classic LSASS     -->
+    <!-- dump path (MiniDump export).                                  -->
+    <!-- ============================================================= -->
+    <RuleGroup name="" groupRelation="or">
+      <ImageLoad onmatch="include">
+        <ImageLoaded condition="end with">comsvcs.dll</ImageLoaded>
+        <ImageLoaded condition="end with">dbghelp.dll</ImageLoaded>
+        <ImageLoaded condition="end with">dbgcore.dll</ImageLoaded>
+      </ImageLoad>
+    </RuleGroup>
+
+    <!-- ============================================================= -->
+    <!-- Event ID 22: DNS query.                                       -->
+    <!-- Scripting engines resolving names is a cheap C2 signal;       -->
+    <!-- browsers excluded (volume).                                   -->
+    <!-- ============================================================= -->
+    <RuleGroup name="" groupRelation="or">
+      <DnsQuery onmatch="include">
+        <Image condition="end with">powershell.exe</Image>
+        <Image condition="end with">pwsh.exe</Image>
+        <Image condition="end with">wscript.exe</Image>
+        <Image condition="end with">cscript.exe</Image>
+        <Image condition="end with">mshta.exe</Image>
+        <Image condition="end with">rundll32.exe</Image>
+        <Image condition="end with">certutil.exe</Image>
+      </DnsQuery>
+    </RuleGroup>
+
+  </EventFiltering>
+</Sysmon>
