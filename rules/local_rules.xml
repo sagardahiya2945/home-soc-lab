@@ -1,0 +1,225 @@
+<!--
+  local_rules.xml — custom detection rules for the Home SOC Lab.
+
+  Install : copy to /var/ossec/etc/rules/local_rules.xml on the Wazuh manager,
+            then restart the manager (systemctl restart wazuh-manager, or
+            docker compose restart wazuh.manager).
+  Validate: /var/ossec/bin/wazuh-logtest lets you paste sample events and see
+            which rule fires before you deploy. Field names below follow the
+            Wazuh 4.x Windows event schema (win.system.*, win.eventdata.*) and
+            assume Sysmon + the EventChannel collection configured in
+            deploy/windows-agent-sysmon-checklist.md.
+
+  Custom rule IDs live in the 100000+ range reserved for local rules.
+  Rules marked "helper" exist only so a frequency rule has something to count;
+  they are not alerts on their own.
+
+  Every detection carries its MITRE ATT&CK mapping twice on purpose: as an XML
+  comment (human-readable, greppable) and in the <mitre> block (so the alert
+  shows the technique in the Wazuh dashboard).
+-->
+<group name="local,home_soc_lab,">
+
+  <!-- ============================================================= -->
+  <!-- MITRE ATT&CK: T1003.001 — OS Credential Dumping: LSASS Memory -->
+  <!-- Logic: Sysmon Event ID 10 (ProcessAccess) where the target is -->
+  <!-- lsass.exe and the granted access mask includes process memory -->
+  <!-- read rights (0x1010 and friends). Legitimate touchers         -->
+  <!-- (Defender, csrss, svchost...) are excluded in the Sysmon      -->
+  <!-- config itself, so anything reaching this rule is suspicious. -->
+  <!-- Test case: TC07 (optional, VM-only — see test-cases/).        -->
+  <!-- ============================================================= -->
+  <rule id="100100" level="12">
+    <field name="win.system.eventID">^10$</field>
+    <field name="win.eventdata.targetImage">lsass\.exe$</field>
+    <field name="win.eventdata.grantedAccess">^0x(1010|1410|1438|143a|1fffff)$</field>
+    <description>Possible LSASS credential dumping: $(win.eventdata.image) opened lsass.exe with memory access $(win.eventdata.grantedAccess)</description>
+    <group>credential_access,sysmon,</group>
+    <mitre>
+      <id>T1003.001</id>
+    </mitre>
+  </rule>
+
+  <!-- ============================================================= -->
+  <!-- MITRE ATT&CK: T1490 — Inhibit System Recovery                 -->
+  <!-- Logic: Sysmon Event ID 1 (ProcessCreate) whose command line   -->
+  <!-- deletes shadow copies (vssadmin/wbadmin) or disables Windows  -->
+  <!-- recovery (bcdedit). This is the classic pre-ransomware move:  -->
+  <!-- destroy the backups first, then encrypt.                      -->
+  <!-- Test case: TC05.                                              -->
+  <!-- ============================================================= -->
+  <rule id="100101" level="12">
+    <field name="win.system.eventID">^1$</field>
+    <field name="win.eventdata.commandLine">vssadmin +[Dd]elete +[Ss]hadows|vssadmin +[Dd]elete +[Ss]hadow|wbadmin +[Dd]elete|bcdedit +.+recoveryenabled +[Nn]o</field>
+    <description>Shadow copies / system recovery tampering: $(win.eventdata.commandLine)</description>
+    <group>defense_evasion,impact,sysmon,</group>
+    <mitre>
+      <id>T1490</id>
+    </mitre>
+  </rule>
+
+  <!-- ============================================================= -->
+  <!-- MITRE ATT&CK: T1059.001 — Command and Scripting Interpreter:  -->
+  <!-- PowerShell                                                    -->
+  <!-- Logic: Sysmon Event ID 1 where powershell.exe / pwsh.exe runs -->
+  <!-- with the switches and .NET idioms that appear in real malware -->
+  <!-- loaders and almost never in interactive admin work: encoded   -->
+  <!-- commands, download cradles (DownloadString, WebClient),       -->
+  <!-- Invoke-Expression, hidden window, execution-policy bypass.    -->
+  <!-- Test case: TC04 (benign encoded payload).                     -->
+  <!-- ============================================================= -->
+  <rule id="100102" level="10">
+    <field name="win.system.eventID">^1$</field>
+    <field name="win.eventdata.image">powershell\.exe$|pwsh\.exe$</field>
+    <field name="win.eventdata.commandLine">-EncodedCommand|-enc |DownloadString|DownloadFile|Invoke-Expression|IEX |WindowStyle +Hidden|ExecutionPolicy +Bypass|ExecutionPolicy +Unrestricted|FromBase64String|Net\.WebClient</field>
+    <description>Suspicious PowerShell execution: $(win.eventdata.commandLine)</description>
+    <group>execution,powershell,sysmon,</group>
+    <mitre>
+      <id>T1059.001</id>
+    </mitre>
+  </rule>
+
+  <!-- ============================================================= -->
+  <!-- Helper for the brute-force rule below.                        -->
+  <!-- MITRE ATT&CK: T1110 — Brute Force (single failed logon)       -->
+  <!-- Logic: one Windows Security Event 4625 (failed logon). Level  -->
+  <!-- 3 = log it, don't alert; the frequency rule decides when a    -->
+  <!-- trickle becomes an attack.                                    -->
+  <!-- ============================================================= -->
+  <rule id="100103" level="3">
+    <field name="win.system.eventID">^4625$</field>
+    <description>Windows failed logon for user $(win.eventdata.targetUserName) from $(win.eventdata.ipAddress)</description>
+    <group>authentication_failed,windows,</group>
+    <mitre>
+      <id>T1110</id>
+    </mitre>
+  </rule>
+
+  <!-- ============================================================= -->
+  <!-- MITRE ATT&CK: T1110 — Brute Force                             -->
+  <!-- Logic: 8+ failed logons (rule 100103) against the SAME        -->
+  <!-- account inside 120 seconds. Threshold tuned for a home lab:   -->
+  <!-- a fat-fingered human rarely fails 8 times in 2 minutes; a     -->
+  <!-- password sprayer always does.                                 -->
+  <!-- Test case: TC01.                                              -->
+  <!-- ============================================================= -->
+  <rule id="100104" level="10" frequency="8" timeframe="120">
+    <if_matched_sid>100103</if_matched_sid>
+    <same_field>win.eventdata.targetUserName</same_field>
+    <description>Possible brute force: multiple failed logons against account $(win.eventdata.targetUserName)</description>
+    <group>brute_force,authentication_failed,windows,</group>
+    <mitre>
+      <id>T1110</id>
+    </mitre>
+  </rule>
+
+  <!-- ============================================================= -->
+  <!-- Helper for the SSH brute-force rule below.                    -->
+  <!-- MITRE ATT&CK: T1110.001 — Brute Force: Password Guessing      -->
+  <!-- Logic: one sshd authentication failure on a Linux agent       -->
+  <!-- (Kali side of the lab). Level 3 = count, don't alert.         -->
+  <!-- ============================================================= -->
+  <rule id="100105" level="3">
+    <decoded_as>sshd</decoded_as>
+    <match>Failed password|authentication failure|Invalid user</match>
+    <description>SSH failed authentication from $(srcip)</description>
+    <group>authentication_failed,sshd,</group>
+    <mitre>
+      <id>T1110.001</id>
+    </mitre>
+  </rule>
+
+  <!-- ============================================================= -->
+  <!-- MITRE ATT&CK: T1110.001 — Brute Force: Password Guessing      -->
+  <!-- Logic: 6+ sshd failures (rule 100105) from the SAME source IP -->
+  <!-- inside 120 seconds. Internet-facing SSH gets this within      -->
+  <!-- minutes of exposure; on a LAN it means something is wrong.    -->
+  <!-- Test case: TC01 (Linux variant).                              -->
+  <!-- ============================================================= -->
+  <rule id="100106" level="10" frequency="6" timeframe="120">
+    <if_matched_sid>100105</if_matched_sid>
+    <same_field>srcip</same_field>
+    <description>Possible SSH brute force from $(srcip)</description>
+    <group>brute_force,authentication_failed,sshd,</group>
+    <mitre>
+      <id>T1110.001</id>
+    </mitre>
+  </rule>
+
+  <!-- ============================================================= -->
+  <!-- Helper for the discovery-burst rule below.                    -->
+  <!-- MITRE ATT&CK: T1033 / T1087 / T1016 — Discovery (single cmd)  -->
+  <!-- Logic: one Sysmon Event ID 1 running a classic host/account/  -->
+  <!-- network discovery binary. Each one alone is normal admin      -->
+  <!-- behaviour, hence level 3 — the burst is the signal.           -->
+  <!-- ============================================================= -->
+  <rule id="100107" level="3">
+    <field name="win.system.eventID">^1$</field>
+    <field name="win.eventdata.image">whoami\.exe$|systeminfo\.exe$|ipconfig\.exe$|net\.exe$|net1\.exe$|tasklist\.exe$|nltest\.exe$|quser\.exe$|qwinsta\.exe$</field>
+    <description>Discovery command executed: $(win.eventdata.image) $(win.eventdata.commandLine)</description>
+    <group>discovery,sysmon,</group>
+    <mitre>
+      <id>T1033</id>
+    </mitre>
+  </rule>
+
+  <!-- ============================================================= -->
+  <!-- MITRE ATT&CK: T1033 — System Owner/User Discovery,            -->
+  <!--               T1087 — Account Discovery,                      -->
+  <!--               T1016 — System Network Configuration Discovery  -->
+  <!-- Logic: 5+ discovery commands (rule 100107) by the same user   -->
+  <!-- inside 60 seconds. Attackers run this sweep right after       -->
+  <!-- landing ("whoami, where am I, who else is here"); admins run  -->
+  <!-- one command at a time. Frequency + same user is what makes    -->
+  <!-- this high-signal instead of noise.                            -->
+  <!-- Test case: TC03.                                              -->
+  <!-- ============================================================= -->
+  <rule id="100108" level="7" frequency="5" timeframe="60">
+    <if_matched_sid>100107</if_matched_sid>
+    <same_field>win.eventdata.user</same_field>
+    <description>Discovery command burst by $(win.eventdata.user) — possible post-exploitation enumeration</description>
+    <group>discovery,sysmon,</group>
+    <mitre>
+      <id>T1033</id>
+      <id>T1087</id>
+      <id>T1016</id>
+    </mitre>
+  </rule>
+
+  <!-- ============================================================= -->
+  <!-- MITRE ATT&CK: T1136.001 — Create Account: Local Account       -->
+  <!-- Logic: Windows Security Event 4720 (a user account was        -->
+  <!-- created). On a single-user home machine ANY new local account -->
+  <!-- the owner didn't just create is a persistence red flag.       -->
+  <!-- Test case: TC06 (creates then deletes a throwaway account).   -->
+  <!-- ============================================================= -->
+  <rule id="100109" level="8">
+    <field name="win.system.eventID">^4720$</field>
+    <description>Local account created: $(win.eventdata.targetUserName) by $(win.eventdata.subjectUserName)</description>
+    <group>persistence,account_creation,windows,</group>
+    <mitre>
+      <id>T1136.001</id>
+    </mitre>
+  </rule>
+
+  <!-- ============================================================= -->
+  <!-- MITRE ATT&CK: T1204.002 — User Execution: Malicious File      -->
+  <!-- (pipeline validation)                                         -->
+  <!-- Logic: Microsoft Defender Operational Event 1116/1117         -->
+  <!-- (malware detected / action taken) forwarded by the agent.     -->
+  <!-- Fires on the EICAR test file, which is exactly the point:     -->
+  <!-- TC02 proves the endpoint-AV → Wazuh → dashboard path works    -->
+  <!-- end-to-end before you ever meet real malware.                 -->
+  <!-- Test case: TC02.                                              -->
+  <!-- ============================================================= -->
+  <rule id="100110" level="10">
+    <field name="win.system.channel">Microsoft-Windows-Windows Defender/Operational</field>
+    <field name="win.system.eventID">^111[67]$</field>
+    <description>Defender malware detection: $(win.eventdata.threatName) at $(win.eventdata.path)</description>
+    <group>malware,windows_defender,</group>
+    <mitre>
+      <id>T1204.002</id>
+    </mitre>
+  </rule>
+
+</group>
