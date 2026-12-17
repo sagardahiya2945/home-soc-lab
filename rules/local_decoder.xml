@@ -1,0 +1,46 @@
+<!--
+  local_decoder.xml — example custom decoder for the Home SOC Lab.
+
+  Install : copy to /var/ossec/etc/decoders/local_decoder.xml on the Wazuh
+            manager, then restart the manager.
+  Validate: /var/ossec/bin/wazuh-logtest — paste a sample line and confirm it
+            decodes as "labapp" with user / srcip extracted.
+
+  Why this exists: Wazuh ships decoders for sshd, Windows events, sudo and
+  hundreds of other sources, so the lab's real telemetry needs no custom
+  decoding. This decoder covers a fictional "labapp" service to demonstrate
+  the skill every SOC engineer eventually needs — teaching the SIEM a log
+  format it has never seen.
+
+  Sample log line it parses:
+    Dec  1 12:04:31 dell-g15 labapp[412]: AUTH_FAIL user=sagar srcip=192.168.1.50 port=51122
+    Dec  1 12:05:02 dell-g15 labapp[412]: AUTH_OK user=sagar srcip=192.168.1.50 port=51123
+
+  Anatomy:
+    <prematch>  cheap first-pass filter — only lines containing "labapp"
+                reach the regex.
+    <regex>     OS_Regex capture groups, in order.
+    <order>     the field name each capture group lands in. Extracted fields
+                (user, srcip) are what rules then match and group on — the
+                SSH brute-force rule's <same_field>srcip</same_field> works
+                exactly this way with the stock sshd decoder.
+-->
+
+<decoder name="labapp">
+  <prematch>labapp</prematch>
+  <regex>labapp\[\d+\]: (\w+) user=(\S+) srcip=(\d+\.\d+\.\d+\.\d+)</regex>
+  <order>labapp.action, user, srcip</order>
+</decoder>
+
+<!--
+  Child decoder: narrows the parent to failed authentications only.
+  A rule can then match <decoded_as>labapp-authfail</decoded_as> instead of
+  re-matching the action string — the same parent/child pattern the stock
+  sshd decoders use.
+-->
+<decoder name="labapp-authfail">
+  <parent>labapp</parent>
+  <prematch>AUTH_FAIL</prematch>
+  <regex>AUTH_FAIL</regex>
+  <order>labapp.result</order>
+</decoder>
